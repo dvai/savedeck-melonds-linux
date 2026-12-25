@@ -1,0 +1,44 @@
+--- a/src/libretro/libretro.cpp
++++ b/src/libretro/libretro.cpp
+@@ -679,4 +679,7 @@
+    {
+    #endif
++      int av = 3;
++      if (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av) && !(av & 1))
++         return;
+       int frontbuf = GPU::FrontBuffer;
+ 
+@@ -707,13 +710,26 @@
+       else
+       {
+-         if(screen_layout_data.enable_top_screen)
+-            copy_screen(&screen_layout_data, GPU::Framebuffer[frontbuf][0], screen_layout_data.top_screen_offset);
+-         if(screen_layout_data.enable_bottom_screen)
+-            copy_screen(&screen_layout_data, GPU::Framebuffer[frontbuf][1], screen_layout_data.bottom_screen_offset);
++         // Borrow a tightly packed framebuffer for this callback only.
++         // Keep the persistent buffer intact for other layouts and frontends.
++         auto layout = screen_layout_data;
++         retro_framebuffer fb{};
++         fb.width = layout.buffer_width;
++         fb.height = layout.buffer_height;
++         fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
++         if (layout.direct_copy && !layout.screen_gap && layout.enable_top_screen &&
++             layout.enable_bottom_screen && fb.width == 256 && fb.height == 384 &&
++             environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb) &&
++             fb.format == RETRO_PIXEL_FORMAT_XRGB8888 && fb.pitch == 256 * 4 && fb.data)
++            layout.buffer_ptr = static_cast<uint16_t*>(fb.data);
+ 
+-         if(cursor_enabled(&input_state) && current_screen_layout != ScreenLayout::TopOnly)
+-            draw_cursor(&screen_layout_data, input_state.touch_x, input_state.touch_y);
++         if(layout.enable_top_screen)
++            copy_screen(&layout, GPU::Framebuffer[frontbuf][0], layout.top_screen_offset);
++         if(layout.enable_bottom_screen)
++            copy_screen(&layout, GPU::Framebuffer[frontbuf][1], layout.bottom_screen_offset);
+ 
+-         video_cb((uint8_t*)screen_layout_data.buffer_ptr, screen_layout_data.buffer_width, screen_layout_data.buffer_height, screen_layout_data.buffer_width * sizeof(uint32_t));
++         if(cursor_enabled(&input_state) && current_screen_layout != ScreenLayout::TopOnly)
++            draw_cursor(&layout, input_state.touch_x, input_state.touch_y);
++
++         video_cb((uint8_t*)layout.buffer_ptr, layout.buffer_width, layout.buffer_height, layout.buffer_width * sizeof(uint32_t));
+       }
+ #ifdef HAVE_OPENGL

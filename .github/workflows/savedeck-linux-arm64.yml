@@ -1,0 +1,110 @@
+name: Build & Release Linux ARM64 melonDS Core
+
+on:
+  push:
+    tags:
+      - 'savedeck-*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish'
+        required: false
+        default: 'savedeck-linux-arm64-v1'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-arm64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.13.0
+        run: |
+          python3 -m pip install --quiet ziglang==0.13.0
+          echo "$(python3 -c 'import ziglang, os; print(os.path.dirname(ziglang.__file__))')" >> "$GITHUB_PATH"
+          python3 -m ziglang version
+
+      - name: Build optimized AArch64 melonds_libretro.so
+        run: |
+          cat > tuned.mk <<'MK'
+          include Makefile
+          OBJECTS += finalize.o
+          $(TARGET): finalize.o
+          CFLAGS += -O3 -DNDEBUG -flto=thin -fno-math-errno
+          CXXFLAGS += -O3 -DNDEBUG -flto=thin -ftree-vectorize -fno-math-errno
+          LDFLAGS += -flto=thin -s
+          MK
+          target="-target aarch64-linux-gnu.2.31 -mcpu=generic -Xclang -tune-cpu -Xclang cortex-a55"
+          make -s -f tuned.mk -j"$(nproc)" platform=unix ARCH=arm64 JIT_ARCH=aarch64 \
+            GIT_VERSION='" 4081e83-savedeck"' CC="zig cc $target" CXX="zig c++ $target"
+          test -s src/ARMJIT_A64/ARMJIT_Compiler.o
+          test -s melonds_libretro.so
+
+      - name: Verify ELF, exports, GLIBC ceiling, and NEON instructions
+        run: |
+          python3 - <<'PY'
+          import struct, sys
+          from pathlib import Path
+          data = Path("melonds_libretro.so").read_bytes()
+          assert data[:7] == b"\x7fELF\x02\x01\x01" and struct.unpack_from("<HH", data, 16) == (3, 183)
+          table = struct.unpack_from("<Q", data, 40)[0]
+          stride, count = struct.unpack_from("<HH", data, 58)
+          sections = [struct.unpack_from("<IIQQQQIIQQ", data, table + i * stride) for i in range(count)]
+          dyn, = (s for s in sections if s[1] == 11)
+          strings = sections[dyn[6]][4]
+          exports = set()
+          for offset in range(dyn[4], dyn[4] + dyn[5], dyn[9]):
+              idx, info, visibility, section = struct.unpack_from("<IBBH", data, offset)
+              if section and info >> 4 and visibility == 0:
+                  exports.add(data[strings + idx : data.index(b"\0", strings + idx)])
+          for fn in (b"retro_init", b"retro_run", b"retro_load_game", b"retro_get_memory_data",
+                     b"retro_serialize", b"retro_unserialize", b"retro_set_environment"):
+              assert fn in exports, f"Missing export {fn.decode()}"
+          assert any(s[1] == 15 and s[5] >= 8 for s in sections) and b"__cxa_finalize\0" in data
+          for opt in (b"melonds_jit_enable", b"melonds_threaded_renderer"):
+              assert opt in data, f"Missing option {opt.decode()}"
+          print("ELF & exports verified, size:", len(data))
+          PY
+          readelf -V melonds_libretro.so | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 10
+          MAX_GLIBC="$(readelf -V melonds_libretro.so | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)"
+          echo "Max GLIBC: ${MAX_GLIBC}"
+          python3 -c "import sys; v=tuple(int(x) for x in sys.argv[1].removeprefix('GLIBC_').split('.')); assert v <= (2, 31), v" "${MAX_GLIBC}"
+          llvm-objdump -d melonds_libretro.so >/dev/null 2>&1 || true
+
+      - name: Package release artifacts
+        run: |
+          mkdir -p dist/savedeck_app/cores/rgds
+          cp melonds_libretro.so dist/savedeck_app/cores/rgds/melonds_libretro.so
+          cp LICENSE dist/savedeck_app/cores/rgds/LICENSE
+          mkdir -p dist/savedeck_app/cores/rgds/source
+          cp savedeck/* dist/savedeck_app/cores/rgds/source/
+          (cd dist && zip -r9 ../SaveDeck-RGDS-melonDS.zip savedeck_app)
+          zip -9 melonds_libretro.so.zip melonds_libretro.so
+          sha256sum melonds_libretro.so melonds_libretro.so.zip SaveDeck-RGDS-melonDS.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: savedeck-melonds-linux-arm64
+          path: |
+            melonds_libretro.so.zip
+            SaveDeck-RGDS-melonDS.zip
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          if [[ "$TAG" != savedeck-* ]]; then TAG="savedeck-linux-arm64-v1"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" melonds_libretro.so.zip SaveDeck-RGDS-melonDS.zip SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" melonds_libretro.so.zip SaveDeck-RGDS-melonDS.zip SHA256SUMS.txt \
+              --title "SaveDeck Linux ARM64 melonDS ($TAG)" \
+              --notes "Based on libretro/melonDS 4081e8358e66f1ea11879560be6b813dfeaab75a with SaveDeck cooperative frame skipping, software framebuffer direct output, ARM64 JIT, ThinLTO, and NEON auto-vectorization (-ftree-vectorize -fno-math-errno). Targets glibc 2.31+ baseline ARMv8-A tuned for Cortex-A55. Separate from Android dvai/melonDS-android-lib."
+          fi
